@@ -47,8 +47,11 @@
 | POST | `/scenario` | 录入预算与端口，立即生成首轮计划并加开 t=0 端口 |
 | POST | `/clock/advance` | body `{"minutes": n}` 推进时钟，到点自动上电/转稳态并重排 |
 | POST | `/ports/{port_id}/fault` | 正在启动的端口报故障，断电退出，按实际占用重排 |
-| GET  | `/state` | 查看时钟、当前占用/余量、计划、全部端口状态与事件日志 |
-| POST | `/reset` | 清空演练会话 |
+| POST | `/audit/readings` | 提交端口分钟级实测功率读数（带唯一编号，幂等去重、迟到重算） |
+| GET  | `/audit/minutes/{minute}` | 查询单分钟审计结论与采用读数 |
+| GET  | `/audit/minutes` | 列出所有已收读数分钟的审计结论 |
+| GET  | `/state` | 查看时钟、当前占用/余量、计划、端口状态、审计摘要与事件日志 |
+| POST | `/reset` | 清空演练会话（含审计读数） |
 
 录入报文示例：
 
@@ -66,6 +69,25 @@
 校验失败返回 HTTP 422 与中文错误信息；未录入场景调用返回 409；
 对非 `STARTING` 端口报故障返回 400，端口不存在返回 404。
 
+### 复电审计（`app/audit.py`）
+
+值班员按模拟分钟核对每个端口的**实测功率**是否超预算：
+
+* **只认真实事件**：端口分钟状态由事件日志中的 `POWER_ON`/`STEADY`/
+  `PORT_FAULT` 重建，故障前计划不参与审计；`OFF`/`FAILED` 分钟不要求读数，
+  对其提交读数返回 422。
+* **幂等去重**：读数带全局唯一 `reading_id`，同编号同内容重复提交返回
+  `DUPLICATE_IGNORED` 且只记一次；同编号不同内容返回 409。
+* **迟到重算**：读数可晚于所属分钟提交，提交即重算该分钟；时钟推进/故障
+  改变事件时间线后，历史分钟结论缓存整体作废，下次查询按新事件重算。
+* **待核与判定**：分钟内任一实际受电端口缺读数即为 `PENDING`，不做预算
+  判定；齐全后实测合计超预算判 `OVER_BUDGET`，并逐端口列出超出当前状态
+  限额（启动比峰值、稳态/在线比稳态值）的端口。
+* 审计与复电互不阻塞：待核/超限期间仍可推进时钟、报故障。
+
+完整字段说明与“故障后迟到读数”演示见 [`docs/audit.md`](docs/audit.md)，
+对应脚本 `scripts/demo_audit.sh`。
+
 ## 3. 用 Docker Compose 启动
 
 ```bash
@@ -73,6 +95,7 @@ docker compose up --build -d
 docker compose ps
 curl http://127.0.0.1:8000/health
 bash scripts/demo.sh           # 端到端演示：录入->推进->故障->重排->不可行场景
+bash scripts/demo_audit.sh     # 审计演示：待核->故障切分->迟到读数重算->超限清单
 docker compose logs -f
 docker compose down
 ```
@@ -98,8 +121,10 @@ python3 -m unittest discover -s tests -v
 * `tests/test_scheduler.py`（15 例）：立即上电、错峰、回退换序、两类
   不可行原因、峰值<稳态校验、时钟推进、故障重排、不可行时保持断电、
   200 组随机场景预算永不超限。
-* `tests/test_api.py`（9 例）：路由、422/409/400/404 错误码、端到端
-  复电/时钟/故障流程。
+* `tests/test_api.py`（15 例）：路由、422/409/400/404 错误码、端到端
+  复电/时钟/故障流程，以及审计入口的待核/迟到重算/幂等/超限/故障并存。
+* `tests/test_audit.py`（18 例）：事件重建状态、读数校验、幂等去重、
+  分钟结论（PENDING/OK/OVER_BUDGET）、迟到重算、故障切分作废与并发提交。
 
 另做过 2000 组随机场景重放验证：**预算超限 0 次、不可行误判 0 次**。
 
@@ -108,18 +133,22 @@ python3 -m unittest discover -s tests -v
 ```
 app/
   scheduler.py   # 纯函数调度核心：状态模型、可行性判定、贪心时间线
-  service.py     # 会话状态、时钟推进、故障注入、重排
+  audit.py       # 审计核心：实际事件重建状态、读数存储、分钟结论与缓存
+  service.py     # 会话状态、时钟推进、故障注入、重排、审计入口
   main.py        # FastAPI 路由与请求校验
-tests/           # unittest 自测
-scripts/demo.sh  # curl+jq 端到端演示
+tests/           # unittest 自测（含审计专项）
+docs/audit.md    # 审计规则与故障后迟到读数演示说明
+scripts/demo.sh        # curl+jq 端到端复电演示
+scripts/demo_audit.sh  # curl+jq 审计演示（故障后迟到读数）
 Dockerfile, docker-compose.yml, requirements.txt
 ```
 
 ## 7. 已知余项
 
-* 本环境无 Docker 守护进程且 Docker Hub 不可达，Compose 文件已通过
-  YAML/语法校验，容器化启动需在具备 Docker 的环境执行；本机已用
-  uvicorn 实跑全部 HTTP 流程与演示脚本验证。
+* 本环境无 Docker 守护进程，`docker compose up --build` 需在具备 Docker 的
+  环境执行；compose/Dockerfile 已通过 YAML 与构建配置静态校验，本机已用
+  uvicorn 实跑全部 HTTP 流程、两套演示脚本与全部自测。
 * `feasible_sequence` 的回溯节点上限为 5 万（交换机端口规模远不会触及）；
   超限时偏保守地判定“不可恢复”，宁可暂缓上电也不会产生超预算方案。
-* 服务为单进程内存态、带锁串行化，未做持久化与多副本；适合演练/单机演示。
+* 服务为单进程内存态、带锁串行化，未做持久化与多副本；审计读数同样仅保
+  存在内存中，`POST /reset` 或重新录入场景会清空，适合演练/单机演示。

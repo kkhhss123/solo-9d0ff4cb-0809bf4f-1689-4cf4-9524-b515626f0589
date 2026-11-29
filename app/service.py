@@ -3,6 +3,17 @@ from __future__ import annotations
 
 from threading import Lock
 
+from .audit import (
+    ACCEPTED,
+    DUPLICATE_IGNORED,
+    FUTURE_MINUTE,
+    ID_CONFLICT,
+    SLOT_CONFLICT,
+    UNKNOWN_PORT,
+    UNPOWERED,
+    AuditStore,
+    port_state_at,
+)
 from .scheduler import (
     EPS,
     PlanEntry,
@@ -27,6 +38,7 @@ class DrillService:
         self.plan_entries: list[PlanEntry] = []
         self.plan_reason: dict | None = None
         self.event_log: list[dict] = []
+        self.audit = AuditStore()
 
     # ------------------------------------------------------------------ #
     def reset(self) -> None:
@@ -36,6 +48,7 @@ class DrillService:
             self.plan_entries = []
             self.plan_reason = None
             self.event_log = []
+            self.audit.reset()
 
     def configure(self, budget: float, ports_in: list[dict]) -> dict:
         with self._lock:
@@ -86,6 +99,8 @@ class DrillService:
                 "at": scn.now, "event": "CONFIGURED",
                 "detail": {"budget": budget, "online_draw": online_steady},
             }]
+            # 重配场景：旧审计读数与新端口/事件时间线不再对应，整体作废
+            self.audit.reset()
             self._replan_locked()
             # 立即加开所有 power_on_at=0 的端口
             self._apply_due_power_ons([])
@@ -123,6 +138,8 @@ class DrillService:
             self._settle_finishes(events)
             self.event_log.append({"at": target, "event": "CLOCK_ADVANCE",
                                    "detail": {"events": events}})
+            # 时钟推进产生新的实际上电/转稳态事件，历史分钟结论需按新时间线重算
+            self.audit.invalidate()
             # 时钟推进后同样尝试贪心补开（例如故障导致计划失效后的空档）
             self._replan_locked()
             self._apply_due_power_ons(events)
@@ -146,6 +163,8 @@ class DrillService:
             })
             p.powered_on_at = None
             p.finish_at = None
+            # 故障改变了端口实际状态，已产生的分钟结论必须作废重算
+            self.audit.invalidate()
             # 后续计划按实际占用重排
             self._replan_locked()
             self._apply_due_power_ons([])
@@ -155,6 +174,97 @@ class DrillService:
         with self._lock:
             self._require_scenario()
             return self._snapshot_locked()
+
+    # ------------------------------------------------------------------ #
+    # 审计：实测功率读数提交与分钟结论查询
+    # ------------------------------------------------------------------ #
+    def _port_powered_at_locked(self, port_id: str, minute: float) -> bool:
+        """按实际事件（而非计划）判定端口在 minute 时刻是否受电。"""
+        port = self.scn.ports[port_id]
+        if port.role == "ONLINE":
+            return True
+        return port_state_at(port_id, minute, self.event_log) in (
+            "STARTING", "STEADY")
+
+    def submit_reading(self, reading_id: str, port_id: str, minute: float,
+                       measured_power: float) -> dict:
+        with self._lock:
+            self._require_scenario()
+            minute = round6(minute)
+            measured_power = round6(measured_power)
+            if minute < 0:
+                raise ServiceError(422, "模拟分钟不能为负。")
+            if measured_power < 0:
+                raise ServiceError(422, "实测功率不能为负。")
+            port = self.scn.ports.get(port_id)
+            known = port is not None
+            powered = known and self._port_powered_at_locked(port_id, minute)
+            outcome, reading = self.audit.submit(
+                reading_id, port_id, minute, measured_power,
+                powered=powered, known_port=known, clock_now=self.scn.now,
+            )
+            if outcome == ID_CONFLICT:
+                raise ServiceError(
+                    409,
+                    f"读数编号 {reading_id} 已存在且内容不一致"
+                    f"（已记录：端口 {reading.port_id}、分钟 {reading.minute}、"
+                    f"功率 {reading.measured_power}W），同一编号不允许重复提交不同读数。",
+                )
+            if outcome == SLOT_CONFLICT:
+                raise ServiceError(
+                    409,
+                    f"端口 {port_id} 在分钟 {minute} 已有读数 {reading.reading_id}，"
+                    "同一端口同一分钟只接受一条读数。",
+                )
+            if outcome == UNKNOWN_PORT:
+                raise ServiceError(404, f"端口 {port_id} 不存在。")
+            if outcome == FUTURE_MINUTE:
+                raise ServiceError(
+                    422,
+                    f"分钟 {minute} 晚于当前模拟时钟 {self.scn.now}，"
+                    "暂不接受未来分钟的读数。",
+                )
+            if outcome == UNPOWERED:
+                state = port_state_at(port_id, minute, self.event_log)
+                raise ServiceError(
+                    422,
+                    f"端口 {port_id} 在分钟 {minute} 的实际状态为 {state}（未受电），"
+                    "审计只接受实际受电（ONLINE/STARTING/STEADY）端口的读数。",
+                )
+            # ACCEPTED 或 DUPLICATE_IGNORED：迟到读数与重复提交都会在此重算分钟结论
+            conclusion = self.audit.evaluate_minute(
+                minute, self.scn, self.event_log)
+            return {
+                "outcome": outcome,
+                "reading_id": reading_id,
+                "minute": minute,
+                "port_id": port_id,
+                "measured_power_w": measured_power,
+                "minute_conclusion": conclusion,
+            }
+
+    def get_minute_audit(self, minute: float) -> dict:
+        with self._lock:
+            self._require_scenario()
+            minute = round6(minute)
+            if not self.audit.has_minute(minute):
+                raise ServiceError(
+                    404, f"分钟 {minute} 尚未收到任何读数，无审计结论。")
+            return self.audit.evaluate_minute(minute, self.scn, self.event_log)
+
+    def list_audits(self) -> dict:
+        with self._lock:
+            self._require_scenario()
+            minutes = self.audit.minutes_with_readings()
+            return {
+                "clock": round6(self.scn.now),
+                "budget": self.scn.budget,
+                "reading_count": self.audit.reading_count(),
+                "minutes": [
+                    self.audit.evaluate_minute(m, self.scn, self.event_log)
+                    for m in minutes
+                ],
+            }
 
     # ------------------------------------------------------------------ #
     def _require_scenario(self) -> None:
@@ -238,6 +348,13 @@ class DrillService:
                 "reason": self.plan_reason,
             },
             "ports": ports,
+            "audit": {
+                "reading_count": self.audit.reading_count(),
+                "minutes": [
+                    self.audit.evaluate_minute(m, self.scn, self.event_log)
+                    for m in self.audit.minutes_with_readings()
+                ],
+            },
             "events": list(self.event_log),
         }
 

@@ -132,6 +132,103 @@ class TestApi(unittest.TestCase):
         self.assertEqual(
             client.post("/clock/advance", json={"minutes": 0}).status_code, 422)
 
+    # ------------------------------------------------------------------ #
+    # 审计入口
+    # ------------------------------------------------------------------ #
+    def _reading(self, rid, pid, minute, power):
+        return client.post("/audit/readings", json={
+            "reading_id": rid, "port_id": pid, "minute": minute,
+            "measured_power": power,
+        })
+
+    def test_audit_pending_then_complete_and_late_recompute(self):
+        client.post("/scenario", json=DEMO_SCENARIO)
+        # t=0 受电端口：O1/O2/C1/C2/C3；先交一条 -> 待核
+        r = self._reading("r-0-O1", "O1", 0, 60)
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.json()["outcome"], "ACCEPTED")
+        self.assertEqual(r.json()["minute_conclusion"]["status"], "PENDING")
+
+        # 迟到读数：其余端口补齐后重算为正式结论
+        for rid, pid, power in [
+            ("r-0-O2", "O2", 30), ("r-0-C1", "C1", 60),
+            ("r-0-C2", "C2", 55), ("r-0-C3", "C3", 40),
+        ]:
+            self.assertEqual(self._reading(rid, pid, 0, power).status_code, 200)
+        r = client.get("/audit/minutes/0")
+        body = r.json()
+        self.assertEqual(body["status"], "OK")
+        self.assertEqual(body["measured_total_w"], 245)
+        self.assertEqual(len(body["adopted_readings"]), 5)
+        self.assertEqual(body["missing_ports"], [])
+
+    def test_audit_duplicate_reading_id_is_idempotent(self):
+        client.post("/scenario", json=DEMO_SCENARIO)
+        self.assertEqual(self._reading("dup", "O1", 0, 60).status_code, 200)
+        r = self._reading("dup", "O1", 0, 60)
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.json()["outcome"], "DUPLICATE_IGNORED")
+        # 同编号不同内容 -> 409
+        r = self._reading("dup", "O1", 0, 61)
+        self.assertEqual(r.status_code, 409)
+        state = client.get("/state").json()
+        self.assertEqual(state["audit"]["reading_count"], 1)
+
+    def test_audit_rejects_unpowered_and_future_readings(self):
+        client.post("/scenario", json=DEMO_SCENARIO)
+        # C4 在 t=0 实际 OFF（计划 t=3 才上电）：不能按计划读数
+        r = self._reading("off", "C4", 0, 90)
+        self.assertEqual(r.status_code, 422)
+        # 未来分钟
+        self.assertEqual(self._reading("fut", "O1", 9, 60).status_code, 422)
+        # 未知端口
+        self.assertEqual(self._reading("unk", "NOPE", 0, 10).status_code, 404)
+
+    def test_audit_over_budget_and_over_limit_ports(self):
+        client.post("/scenario", json=DEMO_SCENARIO)
+        for rid, pid, power in [
+            ("o1", "O1", 60), ("o2", "O2", 30), ("c1", "C1", 96),
+            ("c2", "C2", 55), ("c3", "C3", 200),
+        ]:
+            self._reading(rid, pid, 0, power)
+        body = client.get("/audit/minutes/0").json()
+        # 合计 441 > 400
+        self.assertEqual(body["status"], "OVER_BUDGET")
+        over = {p["port_id"]: p for p in body["over_limit_ports"]}
+        self.assertEqual(set(over), {"C1", "C3"})
+        self.assertEqual(over["C1"]["expected_limit_w"], 90)   # STARTING 峰值
+        self.assertEqual(over["C3"]["expected_limit_w"], 105)
+
+    def test_audit_works_alongside_fault_and_advance(self):
+        client.post("/scenario", json=DEMO_SCENARIO)
+        self._reading("p", "O1", 0, 60)  # 分钟 0 保持待核
+        # 审计不阻塞推进与故障
+        client.post("/clock/advance", json={"minutes": 1})
+        r = client.post("/ports/C1/fault")
+        self.assertEqual(r.status_code, 200)
+        # 故障后分钟 0 的结论按实际事件重算：C1 在分钟 0 仍 STARTING
+        body = client.get("/audit/minutes/0").json()
+        c1 = next(p for p in body["port_results"] if p["port_id"] == "C1")
+        self.assertEqual(c1["state"], "STARTING")
+        # 分钟 2：C1 已 FAILED，不要求其读数即可判正式结论
+        client.post("/clock/advance", json={"minutes": 1})
+        powered = [p["id"] for p in client.get("/state").json()["ports"]
+                   if p["status"] in ("ONLINE", "STARTING", "STEADY")]
+        for pid in powered:
+            self._reading(f"m2-{pid}", pid, 2, 10)
+        body = client.get("/audit/minutes/2").json()
+        self.assertEqual(body["missing_ports"], [])
+        self.assertNotIn("C1", [p["port_id"] for p in body["port_results"]])
+        # 汇总列表与 404
+        listing = client.get("/audit/minutes").json()
+        self.assertEqual(set(m["minute"] for m in listing["minutes"]), {0, 2})
+        self.assertEqual(client.get("/audit/minutes/9").status_code, 404)
+
+    def test_audit_requires_scenario(self):
+        service.reset()
+        self.assertEqual(self._reading("x", "O1", 0, 10).status_code, 409)
+        self.assertEqual(client.get("/audit/minutes/0").status_code, 409)
+
 
 if __name__ == "__main__":
     unittest.main()

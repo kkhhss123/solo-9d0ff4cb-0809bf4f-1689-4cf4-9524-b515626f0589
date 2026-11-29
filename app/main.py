@@ -48,10 +48,13 @@ class AdvanceIn(BaseModel):
     minutes: float = Field(..., gt=0, description="推进的模拟分钟数")
 
 
-@app.post("/ports/{port_id}/fault")
-def fault(port_id: str):
-    """让正在启动的端口报故障：断电退出本轮，其余端口照常运行并重排。"""
-    return service.fault(port_id)
+class ReadingIn(BaseModel):
+    reading_id: str = Field(..., min_length=1, description="读数全局唯一编号")
+    port_id: str = Field(..., min_length=1, description="端口标识")
+    minute: float = Field(..., ge=0, description="读数所属模拟分钟")
+    measured_power: float = Field(..., ge=0, description="该端口该分钟实测功率 W")
+
+
 @app.get("/health")
 def health():
     return {"status": "ok"}
@@ -80,8 +83,37 @@ def fault(port_id: str):
 
 @app.get("/state")
 def get_state():
-    """查看当前时钟、功率占用、计划与全部端口状态。"""
+    """查看当前时钟、功率占用、计划、全部端口状态与审计摘要。"""
     return service.snapshot()
+
+
+@app.post("/audit/readings")
+def submit_reading(body: ReadingIn):
+    """提交一条端口分钟级实测功率读数。
+
+    * 状态按故障/上电/转稳态的实际事件重建，不沿用故障前计划；
+    * 同一 ``reading_id`` 重复提交只记一次（内容一致去重，不一致报 409）；
+    * 迟到读数允许提交，并立即重算所属分钟的结论；
+    * 该分钟任一受电端口缺读数则结论为 PENDING，齐全后才判定预算并列超限端口。
+    """
+    return service.submit_reading(
+        reading_id=body.reading_id,
+        port_id=body.port_id,
+        minute=body.minute,
+        measured_power=body.measured_power,
+    )
+
+
+@app.get("/audit/minutes/{minute}")
+def get_minute_audit(minute: float):
+    """查询单个模拟分钟的审计结论与采用的读数。"""
+    return service.get_minute_audit(minute)
+
+
+@app.get("/audit/minutes")
+def list_audits():
+    """列出所有已收到读数的分钟及其审计结论。"""
+    return service.list_audits()
 
 
 @app.post("/reset")
